@@ -63,6 +63,8 @@ def _kl_div_kernel(
     scale,  # pre-computed reduction scale fused into loss and gradients
     BLOCK_SIZE: tl.constexpr,
     HAS_LABEL: tl.constexpr,
+    COMPUTE_GRADS: tl.constexpr = True,
+    grad_output_ptr=None,  # optional scalar upstream gradient, applied in fp32 before the gradient store
 ):
     pid = tl.program_id(0).to(tl.int64)
     X_ptr += pid * X_stride
@@ -73,9 +75,10 @@ def _kl_div_kernel(
     if HAS_LABEL:
         label = tl.load(label_ptr)
         if label == ignore_index:
-            for i in range(0, n_cols, BLOCK_SIZE):
-                offsets = i + tl.arange(0, BLOCK_SIZE)
-                tl.store(X_ptr + offsets, 0.0, mask=offsets < n_cols)
+            if COMPUTE_GRADS:
+                for i in range(0, n_cols, BLOCK_SIZE):
+                    offsets = i + tl.arange(0, BLOCK_SIZE)
+                    tl.store(X_ptr + offsets, 0.0, mask=offsets < n_cols)
             return
 
     # Everything below runs on fp32 values upcast from X on load (registers),
@@ -123,7 +126,12 @@ def _kl_div_kernel(
     # At a dominant argmax, q - softmax * a2 cancels to 0 once softmax rounds to 1 (arXiv 2610.31642). The gradient
     # sums to 0, so take it as minus the sum over the other entries, which don't cancel. Below softmax 1/2 (s >= 2,
     # which includes ties) nothing collapses and this would only pull the others' rounding error into the argmax.
-    d_argmax = scale * (a2_others - a2 * s_others / s) / temperature
+    # Fold the upstream gradient (e.g. the fp16 loss scale) into the fp32 gradient before it is stored in the
+    # logits' dtype: applied after the fp16 store, it cannot bring back entries that already flushed to zero.
+    grad_scale = scale
+    if grad_output_ptr is not None:
+        grad_scale = scale * tl.load(grad_output_ptr).to(tl.float32)
+    d_argmax = grad_scale * (a2_others - a2 * s_others / s) / temperature
     loss = 0.0
     gap_excess = 0.0
     centered = 0.0
@@ -146,10 +154,11 @@ def _kl_div_kernel(
         gap = tl.minimum(tl.maximum(gap, -0.5), 0.5)
         gap_excess += tl.sum(tl.where(q > 0.0, q * _exp_excess(gap), 0.0), axis=0)
         centered += tl.sum(tl.where(q > 0.0, q * expm1(-gap), 0.0), axis=0)
-        softmax = tl.exp(x - m) / s
-        d = -scale * (q - softmax * a2) / temperature
-        d = tl.where((x == m) & (s < 2.0), d_argmax, d)
-        tl.store(X_ptr + offsets, d, mask=mask)
+        if COMPUTE_GRADS:
+            softmax = tl.exp(x - m) / s
+            d = -grad_scale * (q - softmax * a2) / temperature
+            d = tl.where((x == m) & (s < 2.0), d_argmax, d)
+            tl.store(X_ptr + offsets, d, mask=mask)
 
     # Near the target, the sum above is a small KL left over from O(1) terms. There, with gap = log Q - log P centered
     # under Q, KL = a2 log a2 + sum Q (e^-gap - 1 + gap) + a2 (log1p(B) - B) + a2 log1p(R) for B = sum Q expm1(-gap) / a2
@@ -182,9 +191,9 @@ def fused_linear_kl_div_forward(
 ):
     """Chunked loss and, if ``compute_gradients``, the input/weight gradients.
 
-    With ``grad_output`` given, the logits gradient of each chunk is formed in
-    fp32 and multiplied by ``grad_output`` before it is rounded to the GEMM
-    dtype, so the returned gradients are already scaled.
+    With ``grad_output`` given, the kernel multiplies the fp32 logits gradient by
+    ``grad_output`` before storing it in the logits' dtype, so the returned
+    gradients are already scaled.
     """
     device = student_input.device
 
@@ -238,11 +247,6 @@ def fused_linear_kl_div_forward(
         # in registers, so this is the only chunk-sized transient and the
         # primitive overwrites it in place with the gradient w.r.t. the logits.
         logits_chunk = input_chunk @ student_weight.t()
-        logits_dtype = logits_chunk.dtype
-        if grad_output is not None:
-            # The logits gradient is ~1/(BT * V) per entry; in fp16 it would
-            # flush to zero before grad_output (the loss scale) is applied.
-            logits_chunk = logits_chunk.float()
 
         # Dispatch the per-chunk loss + dL/dlogits so new KL backends are picked
         # up automatically. The Triton primitive writes dx in place into
@@ -258,12 +262,12 @@ def fused_linear_kl_div_forward(
             temperature,
             eps,
             scale,
+            compute_gradients=compute_gradients,
+            grad_output=grad_output,
         )
         loss_1d[start_idx:end_idx] = loss_rows
         if not compute_gradients:
             continue
-        if grad_output is not None:
-            logits_chunk = logits_chunk.mul_(grad_output).to(logits_dtype)
 
         # logits_chunk now holds dL/dlogits, shape: chunk_size x V
         grad_input[start_idx:end_idx] = logits_chunk @ student_weight

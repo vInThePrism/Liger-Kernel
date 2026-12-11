@@ -93,6 +93,8 @@ def kl_loss_and_grad_triton(
     eps: float,
     scale: float,
     *,
+    compute_gradients: bool = True,
+    grad_output: Optional[torch.Tensor] = None,
     mode: Optional[str] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Per-row loss + dL/dlogits for one chunk of the fused-linear KL.
@@ -112,6 +114,11 @@ def kl_loss_and_grad_triton(
         eps: clamp for the target before the log (0 * log 0 = 0).
         scale: pre-computed reduction scale (caller's job), fused into both
             the loss and the gradients.
+        compute_gradients: if False, only the loss is computed and
+            ``logits_chunk`` is left as it is.
+        grad_output: optional scalar upstream gradient, multiplied into the
+            gradients in fp32 before they are stored (so fp16 gradients are
+            scaled before they are rounded).
 
     Returns:
         ``(loss_rows, dx)`` where ``loss_rows.shape == (chunk_BT,)`` (fp32,
@@ -143,6 +150,8 @@ def kl_loss_and_grad_triton(
         scale=scale,
         BLOCK_SIZE=BLOCK_SIZE,
         HAS_LABEL=has_label,
+        COMPUTE_GRADS=compute_gradients,
+        grad_output_ptr=grad_output,
         num_warps=get_num_warps(BLOCK_SIZE),
     )
     return loss_rows, logits_chunk
