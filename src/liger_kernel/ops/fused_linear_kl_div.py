@@ -174,7 +174,18 @@ def fused_linear_kl_div_forward(
     temperature,
     eps,
     accum_dtype=None,
+    *,
+    compute_gradients=True,
+    grad_output=None,
+    weight_requires_grad=None,
+    n_non_ignore=None,
 ):
+    """Chunked loss and, if ``compute_gradients``, the input/weight gradients.
+
+    With ``grad_output`` given, the logits gradient of each chunk is formed in
+    fp32 and multiplied by ``grad_output`` before it is rounded to the GEMM
+    dtype, so the returned gradients are already scaled.
+    """
     device = student_input.device
 
     # inputs have shape: BT x H
@@ -191,20 +202,17 @@ def fused_linear_kl_div_forward(
     chunk_size = min(chunk_size, BT)  # a single chunk covers BT when the budget allows; never exceed BT
     num_chunks = triton.cdiv(BT, chunk_size)  # (BT + chunk_size - 1) // chunk_size
 
-    if accum_dtype is None:
-        grad_weight = torch.zeros_like(student_weight, device=device) if student_weight.requires_grad else None
-    else:
-        grad_weight = (
-            torch.zeros_like(student_weight, dtype=accum_dtype, device=device) if student_weight.requires_grad else None
-        )
-    grad_input = torch.zeros_like(student_input)
+    if weight_requires_grad is None:
+        weight_requires_grad = student_weight.requires_grad
+    grad_weight = None
+    if compute_gradients and weight_requires_grad:
+        grad_weight = torch.zeros_like(student_weight, dtype=accum_dtype, device=device)
+    grad_input = torch.zeros_like(student_input) if compute_gradients else None
     # we use fp32 for the per-row loss accumulator
     loss_1d = torch.zeros((BT,), dtype=torch.float32, device=device)
 
-    if has_label:
-        n_non_ignore = (shift_labels != ignore_index).sum().item()
-    else:
-        n_non_ignore = BT
+    if n_non_ignore is None:
+        n_non_ignore = _count_non_ignore(BT, shift_labels if has_label else None, ignore_index)
 
     # Pre-compute reduction scale (fused into the kernel; matches torch.nn.KLDivLoss semantics)
     if n_non_ignore == 0:
@@ -230,6 +238,11 @@ def fused_linear_kl_div_forward(
         # in registers, so this is the only chunk-sized transient and the
         # primitive overwrites it in place with the gradient w.r.t. the logits.
         logits_chunk = input_chunk @ student_weight.t()
+        logits_dtype = logits_chunk.dtype
+        if grad_output is not None:
+            # The logits gradient is ~1/(BT * V) per entry; in fp16 it would
+            # flush to zero before grad_output (the loss scale) is applied.
+            logits_chunk = logits_chunk.float()
 
         # Dispatch the per-chunk loss + dL/dlogits so new KL backends are picked
         # up automatically. The Triton primitive writes dx in place into
@@ -247,6 +260,10 @@ def fused_linear_kl_div_forward(
             scale,
         )
         loss_1d[start_idx:end_idx] = loss_rows
+        if not compute_gradients:
+            continue
+        if grad_output is not None:
+            logits_chunk = logits_chunk.mul_(grad_output).to(logits_dtype)
 
         # logits_chunk now holds dL/dlogits, shape: chunk_size x V
         grad_input[start_idx:end_idx] = logits_chunk @ student_weight
@@ -311,6 +328,22 @@ def fused_linear_kl_div_forward(
     return loss, grad_input, grad_weight
 
 
+def _count_non_ignore(num_tokens, shift_labels, ignore_index):
+    return (shift_labels != ignore_index).sum().item() if shift_labels is not None else num_tokens
+
+
+def _forms_fp16_gradients(student_input, student_weight, weight_requires_grad):
+    """Whether the logits gradients would be rounded to fp16 in forward."""
+    if student_input.dtype == torch.float16 or (weight_requires_grad and student_weight.dtype == torch.float16):
+        return True
+    if student_input.dtype == torch.float64:
+        return False
+    if _TORCH_VERSION >= Version("2.4.0"):
+        device_type = student_input.device.type
+        return torch.is_autocast_enabled(device_type) and torch.get_autocast_dtype(device_type) == torch.float16
+    return torch.is_autocast_enabled() and torch.get_autocast_gpu_dtype() == torch.float16
+
+
 def fused_linear_kl_div_backward(grad_output, grad_input, grad_weight):
     # If KL is the last layer, grad_output is 1.0. Skip the mul to save time
     if torch.ne(grad_output, torch.tensor(1.0, device=grad_output.device)):
@@ -353,8 +386,10 @@ class LigerFusedLinearKLDivFunction(torch.autograd.Function):
     Fusing the last linear layer with KL divergence against an explicit target distribution.
 
     Handle the forward and backward pass of the final linear layer via KL by avoiding
-    the materialization of the large logits tensor. Since the KL loss is the last layer, we can
-    compute the gradient at the forward pass.
+    the materialization of the large logits tensor. Since the KL loss is the last layer, the
+    gradients are usually computed in the forward pass. When they would be formed in fp16, forward
+    computes only the loss and backward recomputes the gradients with grad_output (e.g. the
+    GradScaler scale) applied before rounding, so that they do not underflow to zero.
 
     The Triton kernel consumes the native-precision GEMM output directly: the FP32
     upcast, temperature scaling, log-softmax, the KL loss and the log-softmax
@@ -410,6 +445,8 @@ class LigerFusedLinearKLDivFunction(torch.autograd.Function):
             shift_labels = shift_labels.contiguous()
             has_label = True
 
+        ctx.defer_grads = _forms_fp16_gradients(student_input, student_weight, ctx.needs_input_grad[1])
+        n_non_ignore = _count_non_ignore(student_input.shape[0], shift_labels, ignore_index)
         loss, grad_input, grad_weight = fused_linear_kl_div_forward(
             student_input,
             student_weight,
@@ -421,17 +458,39 @@ class LigerFusedLinearKLDivFunction(torch.autograd.Function):
             temperature,
             eps,
             accum_dtype,
+            compute_gradients=not ctx.defer_grads,
+            n_non_ignore=n_non_ignore,
         )
-        # downcast to dtype and store for backward
-        ctx.save_for_backward(
-            grad_input.detach(),
-            grad_weight.detach() if grad_weight is not None else None,
-        )
+        if ctx.defer_grads:
+            ctx.kl_args = (reduction, ignore_index, has_label, temperature, eps, accum_dtype)
+            ctx.n_non_ignore = n_non_ignore
+            # A target computed under inference_mode cannot be saved as-is.
+            ctx.save_for_backward(
+                *(
+                    t.clone() if t is not None and t.is_inference() else t
+                    for t in (student_input, student_weight, target, shift_labels)
+                )
+            )
+        else:
+            ctx.save_for_backward(
+                grad_input.detach(),
+                grad_weight.detach() if grad_weight is not None else None,
+            )
         return loss
 
     @staticmethod
     @amp_custom_bwd
     def backward(ctx, grad_output):
-        (grad_input, grad_weight) = ctx.saved_tensors
-        grad_input, grad_weight = fused_linear_kl_div_backward(grad_output, grad_input, grad_weight)
+        if ctx.defer_grads:
+            with torch.no_grad():
+                _, grad_input, grad_weight = fused_linear_kl_div_forward(
+                    *ctx.saved_tensors[:4],
+                    *ctx.kl_args,
+                    grad_output=grad_output,
+                    weight_requires_grad=ctx.needs_input_grad[1],
+                    n_non_ignore=ctx.n_non_ignore,
+                )
+        else:
+            (grad_input, grad_weight) = ctx.saved_tensors
+            grad_input, grad_weight = fused_linear_kl_div_backward(grad_output, grad_input, grad_weight)
         return (grad_input, grad_weight, None, None, None, None, None, None, None)
